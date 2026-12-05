@@ -38,6 +38,10 @@ struct DashboardView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
+        // The 10 Hz live feed only runs while the dashboard exists; closing
+        // the window tears this view down and stops it.
+        .onAppear { engine.beginLiveFeed() }
+        .onDisappear { engine.endLiveFeed() }
     }
 
     @AppStorage("showConfig") private var showConfig = false
@@ -111,23 +115,32 @@ struct DashboardView: View {
     private func card(for controller: ControllerStatus) -> some View {
         let serial = controller.serial
         let player = controller.player
-        ControllerCard(
-            status: controller,
-            pairing: pairingInfo(for: controller),
-            live: player >= 0 ? engine.liveStates[player] : nil,
-            findRSSI: engine.findingSerial == serial ? engine.findRSSI : nil,
-            onTestRumble: { engine.testRumble(player: player) },
-            onNFCProbe: { engine.nfcProbe(serial: serial) },
-            onAudioCapture: { engine.audioCapture(serial: serial) },
-            onAudioTone: { engine.audioToneTest(serial: serial) },
-            onAudioPlayTone: { engine.audioPlayTone(serial: serial) },
-            onHapticMelody: { engine.hapticMelody(serial: serial) },
-            onDisconnect: { engine.disconnect(serial: serial) },
-            onForget: { engine.forget(serial: serial) },
-            onFind: { engine.findController(serial: serial) },
-            isFinding: engine.findingSerial == serial,
-            onLedChanged: { engine.refreshLEDs(serial: serial) },
-            info: engine.info(serial: serial))
+        // Evaluated when the dashboard re-renders (engine changes), not at
+        // the 10 Hz live rate: info() is a synchronous hop to the BT queue.
+        let pairing = pairingInfo(for: controller)
+        let info = engine.info(serial: serial)
+        let finding = engine.findingSerial == serial
+        // Only the cards observe the 10 Hz live model; the rest of the
+        // dashboard re-renders on engine changes (connects, battery steps).
+        LiveObserving(model: engine.live) { live in
+            ControllerCard(
+                status: controller,
+                pairing: pairing,
+                live: player >= 0 ? live.states[player] : nil,
+                findRSSI: finding ? live.findRSSI : nil,
+                onTestRumble: { engine.testRumble(player: player) },
+                onNFCProbe: { engine.nfcProbe(serial: serial) },
+                onAudioCapture: { engine.audioCapture(serial: serial) },
+                onAudioTone: { engine.audioToneTest(serial: serial) },
+                onAudioPlayTone: { engine.audioPlayTone(serial: serial) },
+                onHapticMelody: { engine.hapticMelody(serial: serial) },
+                onDisconnect: { engine.disconnect(serial: serial) },
+                onForget: { engine.forget(serial: serial) },
+                onFind: { engine.findController(serial: serial) },
+                isFinding: finding,
+                onLedChanged: { engine.refreshLEDs(serial: serial) },
+                info: info)
+        }
     }
 
     /// Grip context for a card. A merged pair offers Unlink; a lone Joy-Con
@@ -921,4 +934,13 @@ struct LogLine: View {
         case .error: return .red
         }
     }
+}
+
+/// Scopes observation of a model to `content`: only this subtree re-renders
+/// when the model publishes, not the view that builds it.
+struct LiveObserving<Model: ObservableObject, Content: View>: View {
+    @ObservedObject var model: Model
+    @ViewBuilder let content: (Model) -> Content
+
+    var body: some View { content(model) }
 }

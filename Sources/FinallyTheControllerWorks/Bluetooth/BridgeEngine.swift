@@ -33,6 +33,42 @@ struct ControllerStatus: Identifiable, Sendable {
         let pct = (Double(batteryMillivolts) - 3300) / (4150 - 3300) * 100
         return min(100, max(0, Int(pct)))
     }
+
+    /// Same as far as any UI can tell: everything but the raw voltage, which
+    /// is only ever shown as "has a reading" + percentage.
+    func looksSame(as other: ControllerStatus) -> Bool {
+        id == other.id && player == other.player && name == other.name
+            && serial == other.serial && connectedAt == other.connectedAt
+            && model == other.model && isJoyConPair == other.isJoyConPair
+            && (batteryMillivolts > 0) == (other.batteryMillivolts > 0)
+            && batteryPercent == other.batteryPercent
+    }
+}
+
+/// High-rate, dashboard-only state, kept off `BridgeEngine` on purpose: an
+/// ObservableObject invalidates ALL its observers on ANY @Published change,
+/// and the menu-bar item observes the engine. Publishing 10 Hz input there
+/// made the status item and its menu rebuild ~14x/s for as long as a
+/// controller was connected, window open or not (≈30% CPU).
+/// Main-thread confined like the engine's own @Published state: the engine
+/// only touches it through explicit hops to the main queue.
+final class LiveInputModel: ObservableObject, @unchecked Sendable {
+    /// Throttled (~10 Hz) live input per logical player.
+    @Published private(set) var states: [Int: ControllerState] = [:]
+    /// Live RSSI while Find My Controller is running.
+    @Published private(set) var findRSSI: Int = -100
+
+    func setState(_ state: ControllerState, player: Int) {
+        states[player] = state
+    }
+
+    func clearStates() {
+        if !states.isEmpty { states.removeAll() }
+    }
+
+    func setFindRSSI(_ rssi: Int) {
+        if findRSSI != rssi { findRSSI = rssi }
+    }
 }
 
 enum EngineState: String, Sendable {
@@ -50,12 +86,23 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
     /// Logical player outputs — what games can see.
     static let maxPlayers = 4
 
-    // Main-thread state, for SwiftUI only.
+    // Main-thread state, for SwiftUI only. Everything published HERE must
+    // change rarely: every observer of the engine (including the always-on
+    // menu-bar item) re-renders on any change to any of these. High-rate
+    // data belongs in `live`.
     @Published private(set) var engineState: EngineState = .off
     @Published private(set) var controllers: [ControllerStatus] = []
-    /// Throttled (~10 Hz) live input per player, for the input visualizer.
-    @Published private(set) var liveStates: [Int: ControllerState] = [:]
+
+    /// Throttled (~10 Hz) live input, observed only by the dashboard cards.
+    let live = LiveInputModel()
     private var lastVizPush: [Int: TimeInterval] = [:]   // btQueue
+    /// btQueue. True while a view is watching `live`; when false the 10 Hz
+    /// feed is not sent to the main thread at all.
+    private var liveFeedEnabled = false
+    /// Main thread. Number of views currently watching `live`.
+    private var liveWatchers = 0
+    /// btQueue. Last controller list sent to the UI, for change detection.
+    private var lastPublishedControllers: [ControllerStatus]?
 
     private var central: CBCentralManager!
     private let btQueue = DispatchQueue(label: "com.petersharma.ftcw.bluetooth")
@@ -1116,8 +1163,9 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Find My Controller
 
     /// Live RSSI-based proximity while a find is active (published to UI).
+    /// (The live RSSI itself is published on `live.findRSSI`: it updates
+    /// every 250 ms and must not invalidate the menu bar.)
     @Published private(set) var findingSerial: String?
-    @Published private(set) var findRSSI: Int = -100
     private var findTimer: DispatchSourceTimer?
 
     /// Flash LEDs, pulse rumble, and poll RSSI for ~15 s so a lost
@@ -1132,8 +1180,9 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
             guard let session = self.sessions.values.first(where: { $0.serialNumber == serial })
             else { return }
             DispatchQueue.main.async { self.findingSerial = serial }
-            session.onRSSI = { [weak self] rssi in
-                DispatchQueue.main.async { self?.findRSSI = rssi }
+            let live = self.live
+            session.onRSSI = { rssi in
+                DispatchQueue.main.async { live.setFindRSSI(rssi) }
             }
             var step = 0
             let timer = DispatchSource.makeTimerSource(queue: self.btQueue)
@@ -1248,14 +1297,39 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
         }
         captureLast[player] = out.buttons
 
-        // Feed the dashboard visualizer at ~10 Hz.
+        // Feed the dashboard visualizer at ~10 Hz, only while it is open.
+        guard liveFeedEnabled else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if now - (lastVizPush[player] ?? 0) >= 0.1 {
             lastVizPush[player] = now
             let snapshot = out
-            DispatchQueue.main.async { [weak self] in
-                self?.liveStates[player] = snapshot
+            let live = self.live
+            DispatchQueue.main.async {
+                live.setState(snapshot, player: player)
             }
+        }
+    }
+
+    /// Main thread. A view that shows `live` calls this when it appears and
+    /// `endLiveFeed()` when it disappears; the feed runs while any view is
+    /// watching it.
+    func beginLiveFeed() {
+        liveWatchers += 1
+        if liveWatchers == 1 {
+            btQueue.async { [weak self] in self?.liveFeedEnabled = true }
+        }
+    }
+
+    /// Main thread. Counterpart of `beginLiveFeed()`.
+    func endLiveFeed() {
+        guard liveWatchers > 0 else { return }
+        liveWatchers -= 1
+        if liveWatchers == 0 {
+            btQueue.async { [weak self] in
+                self?.liveFeedEnabled = false
+                self?.lastVizPush.removeAll()
+            }
+            live.clearStates()
         }
     }
 
@@ -1373,7 +1447,8 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
 
     private func publishState(_ state: EngineState) {
         DispatchQueue.main.async { [weak self] in
-            self?.engineState = state
+            guard let self, self.engineState != state else { return }
+            self.engineState = state
         }
     }
 
@@ -1414,6 +1489,15 @@ final class BridgeEngine: NSObject, ObservableObject, @unchecked Sendable {
                 model: session.model))
         }
         snapshot.sort { $0.id < $1.id }
+        // Called ~3x/s per controller for battery refresh; the raw voltage
+        // jitters on every reading, so only publish what the UI would show
+        // differently. Otherwise every engine observer re-renders for nothing.
+        if let last = lastPublishedControllers,
+           last.count == snapshot.count,
+           zip(last, snapshot).allSatisfy({ $0.looksSame(as: $1) }) {
+            return
+        }
+        lastPublishedControllers = snapshot
         DispatchQueue.main.async { [weak self] in
             self?.controllers = snapshot
         }
