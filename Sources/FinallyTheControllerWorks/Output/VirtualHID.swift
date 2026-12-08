@@ -109,10 +109,24 @@ final class VirtualHIDSink: ControllerOutputSink, @unchecked Sendable {
     /// deciding the entitlement really is absent. Must run on `queue`.
     private func createDevice(slot: Int, model: Switch2.Model) {
         guard devices[slot] == nil, activeSlots.contains(slot) else { return }
+        // Present as an Xbox Wireless Controller, NOT as the real Nintendo
+        // VID/PID. Browsers read gamepads through Apple's GameController
+        // framework (Safari) and Chromium's VID/PID standard-mapping table
+        // (Chrome/Brave/Edge). Neither recognizes the Nintendo vendor ID with
+        // a brand-new Switch 2 product ID, so the virtual pad is invisible to
+        // the Gamepad API — confirmed: it appears in Steam/emulators (raw
+        // IOKit HID) but in no browser (Safari and Brave both fail), which
+        // breaks browser cloud gaming (xCloud) and every web game.
+        // 0x045E/0x02EA is a known controller with a "standard" mapping, so
+        // the pad becomes visible and standard-mapped to the Gamepad API.
+        // Slots stay distinct via serialNumber/uniqueID below.
+        // NOTE (untested — author has the entitlement to verify): the button
+        // and axis order in `gamepadDescriptor` / `report(from:)` may need
+        // aligning to the Xbox standard layout for correct button mapping.
         let props = HIDVirtualDevice.Properties(
             descriptor: Self.gamepadDescriptor,
-            vendorID: UInt32(Switch2.nintendoVendorID),
-            productID: UInt32(model.rawValue),
+            vendorID: 0x045E,   // Microsoft
+            productID: 0x02EA,  // Xbox Wireless Controller (Chromium "standard" mapping)
             transport: nil,
             product: "\(model.displayName) (Finally)",
             manufacturer: "Finally the Controller Works",
