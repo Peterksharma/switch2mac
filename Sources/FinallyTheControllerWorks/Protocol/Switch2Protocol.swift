@@ -71,6 +71,7 @@ enum Switch2 {
 
     enum Command {
         static let memory: UInt8 = 0x02
+        static let chargingGrip: UInt8 = 0x08
         static let leds: UInt8 = 0x09
         static let vibration: UInt8 = 0x0A
         static let feature: UInt8 = 0x0C
@@ -79,6 +80,7 @@ enum Switch2 {
 
     enum Subcommand {
         static let memoryRead: UInt8 = 0x04
+        static let gripButtonsEnable: UInt8 = 0x02
         static let ledsSetPlayer: UInt8 = 0x07
         static let vibrationPlayPreset: UInt8 = 0x02
         static let featureInit: UInt8 = 0x02
@@ -338,6 +340,9 @@ enum Switch2 {
     struct InputReport: Sendable {
         let timestamp: UInt32
         let buttons: Buttons
+        /// Joy-Con 2 seated in the Charging Grip: the top three bits of the
+        /// button field read 001 and byte 9 reads 0x02. (Loose: 111 / 0x0F.)
+        let inChargingGrip: Bool
         let leftStickRaw: (UInt16, UInt16)
         let rightStickRaw: (UInt16, UInt16)
         let batteryMillivolts: UInt16
@@ -366,6 +371,8 @@ enum Switch2 {
             guard data.count >= 0x3C else { return nil }
             timestamp = Switch2.u32(data, 0)
             buttons = Buttons(rawValue: Switch2.u32(data, 4))
+            inChargingGrip = data[data.startIndex + 7] & 0xE0 == 0x20
+                && data[data.startIndex + 9] == 0x02
             leftStickRaw = Switch2.stickXY(data, 10)
             rightStickRaw = Switch2.stickXY(data, 13)
             mouseX = Switch2.u16(data, 0x10)

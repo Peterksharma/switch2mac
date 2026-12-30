@@ -82,6 +82,12 @@ final class ControllerSession: NSObject, @unchecked Sendable {
     private var rumbleSetAt: TimeInterval = 0
     private var rumbleActive = false
 
+    /// Charging Grip GL/GR stay silent until enabled; the enable is
+    /// sent again each time the Joy-Con is seated.
+    private var gripButtonsEnabled = false
+    private var gripEnableAttempts = 0
+    private var gripEnableTriedAt: TimeInterval = 0
+
     /// Latest decoded state; reads from other threads are tolerated (single
     /// word-sized fields, refreshed at 33 Hz — stale data is harmless).
     private(set) var state = ControllerState()
@@ -635,6 +641,7 @@ final class ControllerSession: NSObject, @unchecked Sendable {
         }
         lastReportAt = now
         reportCount &+= 1
+        updateChargingGrip(attached: report.inChargingGrip, now: now)
 
         var s = ControllerState()
         s.buttons = report.buttons
@@ -688,6 +695,29 @@ final class ControllerSession: NSObject, @unchecked Sendable {
         // Battery / rate refresh for the UI at ~1 Hz.
         if reportCount % 33 == 0 {
             delegate?.sessionDidUpdateState(self)
+        }
+    }
+
+    /// Enable GL/GR when a Joy-Con is seated in the Charging Grip. Best
+    /// effort: a missing reply is retried a few times, never fatal.
+    private func updateChargingGrip(attached: Bool, now: TimeInterval) {
+        guard model == .joyCon2Left || model == .joyCon2Right else { return }
+        guard attached else {
+            gripButtonsEnabled = false
+            gripEnableAttempts = 0
+            return
+        }
+        guard !gripButtonsEnabled, gripEnableAttempts < 4,
+              now - gripEnableTriedAt >= 1.0,
+              keepAliveTimer != nil,      // handshake finished
+              pendingCommand == nil else { return }
+        gripEnableAttempts += 1
+        gripEnableTriedAt = now
+        writeCommand(Switch2.Command.chargingGrip, Switch2.Subcommand.gripButtonsEnable,
+                     Data([0x01, 0, 0, 0])) { [weak self] resp in
+            guard let self, resp != nil else { return }
+            self.gripButtonsEnabled = true
+            self.log(.info, "slot \(self.slot + 1): charging grip GL/GR enabled")
         }
     }
 

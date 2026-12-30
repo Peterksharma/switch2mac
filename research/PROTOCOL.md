@@ -95,6 +95,7 @@ Commands used here:
 | Command | Sub | Purpose |
 |---|---|---|
 | `0x02` | `0x04` | Memory read |
+| `0x08` | `0x02` | Enable Charging Grip GL/GR buttons |
 | `0x09` | `0x07` | Set player LEDs |
 | `0x0A` | `0x02` | Play built-in vibration preset |
 | `0x0C` | `0x02` | Set feature mask |
@@ -131,6 +132,15 @@ payload `flags 00 00 00`:
 Practical masks: `0xB7` on Joy-Cons (buttons+sticks+motion+mouse+battery+mag),
 `0xA7` on Pro/GameCube (no mouse bit). Note: `0xFF` induces phantom ZL/ZR bits
 on Joy-Cons — enable specific bits, not all of them.
+
+### Charging Grip buttons
+
+GL/GR on the Joy-Con 2 Charging Grip never appear in the button bitmask until
+they are enabled: `0x08/0x02` with payload `01 00 00 00`, sent to each Joy-Con
+while it is seated. Send it again after a Joy-Con is reseated.
+
+A seated Joy-Con can be recognized from the input report: `byte[0x07] & 0xE0`
+is `0x20` and `byte[0x09]` is `0x02` (loose: `0xE0` and `0x0F`).
 
 ---
 
